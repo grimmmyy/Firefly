@@ -28,6 +28,12 @@
   (DLNA) service off and with status checks cut to one per 5 minutes.
 - `pi/rxbaseline.sh`: a 48 h test with the whole bridge kept away from the
   receiver; it can arm itself to start after the next recovery.
+- Fixed: restarting the bridge during a freeze sent it back to the configured
+  address, even when the receiver had since moved. It now keeps the last known
+  address, and keeps that record current.
+- Alexa: a repeated receiver on/off command within 5 s of one that worked is
+  answered without resending it. The repeat was held for about 4 s, which is the
+  likely reason Alexa reported a problem after waking the receiver.
 - `pi/rxkeep.sh`: keeps the rolling capture from overwriting itself during a
   test.
 

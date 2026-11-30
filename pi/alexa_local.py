@@ -73,6 +73,25 @@ def receiver_get():
 
 _last_on = [0.0]
 
+# Alexa sends "turn on" twice, under half a second apart. The bridge holds a
+# second power command for several seconds while the receiver settles, long
+# enough for Alexa to report a problem, so a repeat is answered without resending.
+REPEAT_S = 5
+_power_lock = threading.Lock()
+_power_done = [None, 0.0]        # last power command that worked, and when
+
+
+def receiver_power(on):
+    with _power_lock:            # a repeat may arrive while the first still runs
+        if _power_done[0] == on and time.monotonic() - _power_done[1] < REPEAT_S:
+            log.info("repeat of power on=%s skipped", on)
+            return
+        _power_done[0] = None    # unknown until this one has worked
+        api("receiver/power", on="1" if on else "0")
+        # on = arm follow mode ("Alexa, play X" then moves to the receiver)
+        api("follow", on="1" if on else "0")
+        _power_done[:] = [on, time.monotonic()]
+
 
 def receiver_set(on=None, bri=None):
     # Alexa often sends bri=254 along with (or right after) "turn on" to restore a
@@ -86,9 +105,7 @@ def receiver_set(on=None, bri=None):
     if on is not None and bri is not None:
         bri = None
     if on is not None:
-        api("receiver/power", on="1" if on else "0")
-        # on = arm follow mode ("Alexa, play X" then moves to the receiver)
-        api("follow", on="1" if on else "0")
+        receiver_power(bool(on))
     if bri is not None:
         mx = status().get("receiver", {}).get("max_db", -10)
         db = -80.5 + (bri / 254) * (mx + 80.5)

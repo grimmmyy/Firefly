@@ -1838,11 +1838,7 @@ def set_receiver(ip, why=""):
         rx_stats["streak"], rx_stats["retry_at"] = 0, 0.0
     upnp.update(sid=None, until=0.0, state=None, uri=None)
     invalidate_basic()
-    try:
-        with open(RECEIVER_FILE, "w") as f:
-            f.write(ip)
-    except OSError:
-        pass
+    save_receiver(ip)
 
 
 def _ync_alive(ip, timeout=3):
@@ -1858,20 +1854,40 @@ def _ync_alive(ip, timeout=3):
         return False
 
 
-def locate_receiver_at_start():
-    """Configured address first, then the last one we found, then SSDP."""
-    if _ync_alive(RECEIVER):
-        return
+def save_receiver(ip):
     try:
-        saved = open(RECEIVER_FILE).read().strip()
+        with open(RECEIVER_FILE, "w") as f:
+            f.write(ip)
     except OSError:
-        saved = ""
+        pass
+
+
+def saved_receiver():
+    """The last address the receiver was found at, or "" if none is usable."""
+    try:
+        with open(RECEIVER_FILE) as f:
+            return str(ipaddress.ip_address(f.read().strip()))
+    except (OSError, ValueError):
+        return ""
+
+
+def locate_receiver_at_start():
+    """Configured address first, then the last one we found, then SSDP. A frozen
+    receiver answers none of these: then keep the last known address, which is
+    newer than the configured one."""
+    if _ync_alive(RECEIVER):
+        save_receiver(RECEIVER)      # or an older saved address would linger
+        return
+    saved = saved_receiver()
     if saved and saved != RECEIVER and _ync_alive(saved):
         set_receiver(saved, "last known address")
         return
     ip = discover_receiver()
     if ip:
         set_receiver(ip, "found by SSDP at start")
+        save_receiver(ip)
+    elif saved:
+        set_receiver(saved, "last known address, not answering yet")
 
 
 def receiver_finder():
