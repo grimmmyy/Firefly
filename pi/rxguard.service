@@ -1,0 +1,13 @@
+[Unit]
+Description=Receiver guard: only phones and this Pi may talk to the RX-V671
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/spotcast/rxguard.py
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
