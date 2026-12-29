@@ -69,5 +69,29 @@ class Power(unittest.TestCase):
         self.assertEqual(self.sent(), ["1", "1"])
 
 
+class ReadBack(unittest.TestCase):
+    """A failed command must not read back as the opposite (Alexa speaks up)."""
+
+    def setUp(self):
+        alexa_local._want.clear()
+        self.addCleanup(alexa_local._want.clear)
+        self.dev = {"name": "Receiver", "dim": True, "get": lambda: {"on": False, "bri": 1}}
+
+    def state(self):
+        return alexa_local.light_json("1", self.dev)["state"]
+
+    def test_shows_the_requested_state_then_the_real_one(self):
+        self.assertFalse(self.state()["on"])
+        alexa_local.remember_want("1", True, None)
+        self.assertTrue(self.state()["on"])
+        t, w = alexa_local._want["1"]
+        alexa_local._want["1"] = (t - alexa_local.WANT_S - 1, w)
+        self.assertFalse(self.state()["on"])
+
+    def test_other_devices_are_unaffected(self):
+        alexa_local.remember_want("2", True, None)
+        self.assertFalse(self.state()["on"])
+
+
 if __name__ == "__main__":
     unittest.main()

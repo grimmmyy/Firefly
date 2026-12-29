@@ -278,8 +278,24 @@ def devices():
     return _dev_cache["d"]
 
 
+# After a command, Alexa reads the device back and speaks up ("check that it's on")
+# if it doesn't show what was asked. The receiver can be frozen or slow, so show the
+# requested state for a while. Real failures go to the phone (receiver-down alert).
+WANT_S = 60
+_want = {}                       # device id -> (time, {"on": .., "bri": ..})
+
+
+def remember_want(i, on, bri):
+    w = {k: v for k, v in (("on", on), ("bri", bri)) if v is not None}
+    if w:
+        _want[i] = (time.monotonic(), w)
+
+
 def light_json(i, d):
     st = d["get"]()
+    t, w = _want.get(i, (0, None))
+    if w and time.monotonic() - t < WANT_S:
+        st = {**st, **w}
     j = {
         "state": {"on": st["on"], "reachable": True, "alert": "none", "mode": "homeautomation"},
         "type": "Dimmable light" if d["dim"] else "On/Off plug-in unit",
@@ -339,6 +355,9 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = self.path.rstrip("/")
+        # who asks, and when: to match against what the Echo says out loud
+        log.info("read %s from %s", "/".join(p.split("/")[3:]) or p.split("/")[1],
+                 self.client_address[0])
         if p == "/description.xml":
             return self.send(DESCRIPTION, "text/xml")
         parts = p.split("/")       # ['', 'api', user, 'lights', id]
@@ -360,6 +379,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         # "link button" pairing: Echo creates a user; always accept
         self.body()
+        log.info("pairing request from %s", self.client_address[0])
         self.send([{"success": {"username": "firefly" + SERIAL}}])
 
     def do_PUT(self):
@@ -369,7 +389,9 @@ class H(BaseHTTPRequestHandler):
             i, d = parts[4], devices()[parts[4]]
             on = data.get("on")
             bri = data.get("bri") if d["dim"] else None
-            log.info("alexa -> %s on=%s bri=%s", d["name"], on, bri)
+            log.info("alexa -> %s on=%s bri=%s from %s", d["name"], on, bri,
+                     self.client_address[0])
+            remember_want(i, on, bri)
             try:
                 d["set"](on=on, bri=bri)
             except Exception as e:

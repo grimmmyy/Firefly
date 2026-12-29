@@ -139,9 +139,9 @@ def message(r):
         return (f"Receiver web control is frozen but port 50000 still answers. Not "
                 f"power cycling it because {r['why']}")
     if res in ("ynca-dead", "ynca-silent"):
-        return "Receiver is frozen on both control ports - re-seat its network cable"
-    return ("Receiver is frozen and automatic recovery did not work - re-seat its "
-            "network cable")
+        return "Receiver is frozen - turn it off with its power button, wait 10 s, turn it on"
+    return ("Receiver is frozen and automatic recovery did not work - turn it off "
+            "with its power button, wait 10 s, turn it on")
 
 
 def due(first_fail, last, now):

@@ -977,7 +977,7 @@ def health_monitor():
                 frozen = sh_out(["ping", "-c1", "-W1", RECEIVER]).find(" 0% packet loss") >= 0
                 alert("receiver-down",
                       "Receiver (RX-V671) answers ping but its network control is frozen - "
-                      "unplug it from the wall for 30 s" if frozen else
+                      "turn it off with its power button, wait 10 s, turn it on" if frozen else
                       "Receiver (RX-V671) unreachable for a minute - "
                       "check its power and network cable")
         else:
@@ -1100,9 +1100,10 @@ def stream_rest():
     while True:
         time.sleep(15)
         try:
-            if activity["last_sound"] == 0:
-                activity["last_sound"] = time.time()   # just started: no history yet
-            quiet = time.time() - activity["last_sound"]
+            # No sound since we started: count from the start. Never write a made-up
+            # last_sound here: sound_watch takes it for real audio and switches the
+            # receiver on (it did, after every nightly restart).
+            quiet = time.time() - (activity["last_sound"] or health["started"])
             if any(x.playing for x in slots.slots) or quiet < STREAM_IDLE_STOP_S:
                 continue
             if wav_hub.count() == 0:
@@ -1115,15 +1116,117 @@ def stream_rest():
             log.info("stream_rest: %s", e)
 
 
+# The RX-V671 was powered on, idle and on its PC input before 10 of the 11 freezes
+# whose state was captured (Nov 26 - Dec 25). Unproven as a cause; parking it in
+# standby is the test. Set SPOTCAST_PARK_IDLE=0 to leave it on.
+PARK_IDLE = os.environ.get("SPOTCAST_PARK_IDLE", "1") == "1"
+_park = {"since": None}
+
+
+def park_idle_receiver(now=None):
+    """Standby for a receiver left on the PC input with nothing playing for
+    IDLE_HANDBACK_MIN minutes, whoever left it there. True if it was parked."""
+    now = now or time.time()
+    pw, inp = receiver_status()
+    if pw != "On" or inp != "PC" or not bridge_idle():
+        _park["since"] = None
+        return False
+    if _park["since"] is None:
+        _park["since"] = now
+    if now - max(_park["since"], activity["last_sound"]) < IDLE_HANDBACK_MIN * 60:
+        return False
+    # Firefly can cast to the receiver directly, which the bridge can't hear
+    state, _ = transport_state()
+    if state not in ("STOPPED", "NO_MEDIA_PRESENT", "PAUSED_PLAYBACK"):
+        if state is not None:
+            _park["since"] = now
+        return False
+    invalidate_basic()
+    if receiver_status() != ("On", "PC"):        # changed since the cached reading
+        _park["since"] = None
+        return False
+    ync('<YAMAHA_AV cmd="PUT"><Main_Zone><Power_Control><Power>Standby'
+        '</Power></Power_Control></Main_Zone></YAMAHA_AV>')
+    invalidate_basic()
+    _park["since"] = None
+    log.info("idle: receiver parked in standby (was on, PC input, nothing playing)")
+    event("parked")
+    return True
+
+
+# Dead-man timer. A frozen receiver ignores the network, but its front panel still
+# works, and a power-button cycle cleared the freeze on Dec 25 and Dec 27 2026. So keep
+# its own 120 min sleep timer running and wind it back while it answers: if it
+# freezes, nobody winds it back and it should switch itself off within two hours.
+# Off by default: on Dec 27 2026 the timer did not release a frozen receiver.
+SLEEP_GUARD = os.environ.get("SPOTCAST_SLEEP_GUARD", "0") == "1"
+SLEEP_GUARD_FILE = "/var/lib/spotcast-user/sleep_guard"
+SLEEP_REWIND_S = 600       # keeps the reading at "120 min", so 30/60/90 is a person's
+
+
+def set_rx_sleep(val=None):
+    """Set the receiver's sleep timer, or read it when val is None."""
+    r = ync(f'<YAMAHA_AV cmd="{"PUT" if val else "GET"}"><Main_Zone><Power_Control><Sleep>'
+            f'{val or "GetParam"}</Sleep></Power_Control></Main_Zone></YAMAHA_AV>')
+    r = r.decode("utf-8", "replace") if isinstance(r, bytes) else r
+    if 'RC="0"' not in r:
+        raise RuntimeError("receiver refused the sleep timer")
+    return r.split("<Sleep>")[1].split("<")[0] if "<Sleep>" in r else None
+
+
+def sleep_guard_step(now=None):
+    """Wind the dead-man timer back if it is due. True if it was."""
+    now = now or time.time()
+    if receiver_status()[0] != "On":
+        return False
+    try:
+        with open(SLEEP_GUARD_FILE) as f:        # survives a bridge restart
+            age = now - float(f.read())
+    except (OSError, ValueError):
+        age = None
+    if age is not None and 0 <= age < SLEEP_REWIND_S:
+        return False
+    ours = age is not None and 0 <= age < 7200
+    cur = set_rx_sleep()
+    if cur != "Off" and not (ours and cur == "120 min"):
+        return False                             # someone's own sleep timer
+    # Written first: an unowned 120 min timer would cut the music off
+    with open(SLEEP_GUARD_FILE, "w") as f:
+        f.write(str(now - SLEEP_REWIND_S))
+    if cur != "Off":
+        set_rx_sleep("Off")                      # setting 120 again may not restart it
+    set_rx_sleep("120 min")
+    with open(SLEEP_GUARD_FILE, "w") as f:
+        f.write(str(now))
+    if not ours:
+        log.info("sleep guard: receiver's own 120 min timer armed")
+        event("sleep-guard")
+    return True
+
+
+def sleep_guard():
+    while True:
+        time.sleep(60)
+        try:
+            sleep_guard_step()
+        except Exception as e:
+            log.info("sleep guard: %s", e)
+
+
 def idle_handback():
     """After IDLE_HANDBACK_MIN minutes with nothing playing, give the receiver back:
-    restore the input it was on (or standby if we woke it)."""
+    standby, or with PARK_IDLE off the input it was on (standby if we woke it)."""
     while True:
         time.sleep(30)
         if any(x.playing for x in slots.slots) or time.time() - activity["last_sound"] < 30:
             health["last_playing"], health["handed_back"] = time.time(), False
             continue
         if health["handed_back"] or not prev_receiver.get("saved"):
+            try:
+                if PARK_IDLE:
+                    park_idle_receiver()
+            except Exception as e:
+                log.info("parking failed: %s", e)
             continue
         if health["last_playing"] and \
                 time.time() - health["last_playing"] < IDLE_HANDBACK_MIN * 60:
@@ -1135,9 +1238,10 @@ def idle_handback():
             continue
         try:
             soap("AVTransport", "Stop", [("InstanceID", 0)])
-            if prev_receiver.get("power") != "On":
+            if PARK_IDLE or prev_receiver.get("power") != "On":
                 ync('<YAMAHA_AV cmd="PUT"><Main_Zone><Power_Control><Power>Standby'
                     '</Power></Power_Control></Main_Zone></YAMAHA_AV>')
+                invalidate_basic()
                 log.info("idle: receiver back to standby")
             elif prev_receiver.get("input") and prev_receiver["input"] != "PC":
                 ync('<YAMAHA_AV cmd="PUT"><Main_Zone><Input><Input_Sel>'
@@ -2415,6 +2519,8 @@ def main():
     threading.Thread(target=buffer_tuner, daemon=True).start()
     threading.Thread(target=health_monitor, daemon=True).start()
     threading.Thread(target=idle_handback, daemon=True).start()
+    if SLEEP_GUARD:
+        threading.Thread(target=sleep_guard, daemon=True).start()
     threading.Thread(target=stream_rest, daemon=True).start()
     threading.Thread(target=pin_stream_volumes, daemon=True).start()
     threading.Thread(target=sleep_watch, daemon=True).start()
